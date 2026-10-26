@@ -1,0 +1,18 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 本地备份与日志（原机保留了 smart_search_server.py.bak-2026*）
+*.bak
+*.bak-*
+*.log
+
+# 密钥与本机配置：只保留 example/模板文件
+.env
+.env.*
+*.key
+mcp.json
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
