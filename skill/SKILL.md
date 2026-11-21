@@ -19,12 +19,12 @@ description: >
 |----|-----|
 | MCP 注册名 | `smart-search`（stdio，scope `global`，`exposure: direct`） |
 | 工具名 | `mcp__smart_search__smart_search`（下划线，不是连字符） |
-| 服务器脚本 | `C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes5\smart_search_server.py` |
-| 解释器 | `C:\Users\14433\AppData\Local\Programs\Python\Python311\python.exe`（依赖 `mcp`、`requests`，已装） |
-| 配置文件 | `C:\Users\14433\.pi\agent\mcp.json`（全局；项目级为 `<项目>\.pi\mcp.json`） |
-| 必须在线 | BGE 重排 `POST 127.0.0.1:19002/v1/rerank`；启停 `py C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_tool.py start\|stop rerank` |
+| 服务器脚本 | `<仓库路径>\smart_search_server.py` |
+| 解释器 | `<python>`（依赖 `mcp`、`requests`，已装） |
+| 配置文件 | `<你的 mcp.json>`（全局；项目级为 `<项目>\.pi\mcp.json`） |
+| 必须在线 | BGE 重排 `POST 127.0.0.1:19002/v1/rerank`；启停 `py <BGE 目录>\bge_tool.py start\|stop rerank` |
 | 出站接口 | `api.tavily.com`（搜索）、`api.deepseek.com`（整理） |
-| 日志 | pi 侧 `C:\Users\14433\.pi\agent\mcp.log`；BGE 侧 `C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_rerank.log` |
+| 日志 | pi 侧 `<你的目录>\.pi\agent\mcp.log`；BGE 侧 `<BGE 目录>\bge_rerank.log` |
 
 服务器名里的 `-` 会被 pi 换成 `_`，所以工具名是 `mcp__smart_search__smart_search`；pi 0.99.2 起才如此，旧写法 `mcp__smart-search__smart_search` 已不存在。升级 pi 后工具「突然找不到」时见 [references/pi-mcp.md](references/pi-mcp.md)。
 
@@ -36,8 +36,8 @@ description: >
 {
   "mcpServers": {
     "smart-search": {
-      "command": "C:\\Users\\14433\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
-      "args": ["C:\\Users\\14433\\AppData\\Roaming\\CherryStudio\\Data\\Agents\\ogsldhes5\\smart_search_server.py"],
+      "command": "<python>",
+      "args": ["<仓库路径>/smart_search_server.py"],
       "env": { "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8" },
       "exposure": "direct",
       "description": "联网搜索：Tavily 检索 + 本地 BGE 精排 + DeepSeek 整理，返回带来源编号的整理结果",
@@ -52,12 +52,12 @@ description: >
 写文件用 `pi mcp add`（同名条目直接替换，且不连接）：
 
 ```bash
-pi mcp add smart-search \
+pi mcp add smart-search   # 以 pi 为例，其它客户端见 README「接入」 \
   --exposure direct \
   --description '联网搜索：Tavily 检索 + 本地 BGE 精排 + DeepSeek 整理，返回带来源编号的整理结果' \
   --env PYTHONUTF8=1 --env PYTHONIOENCODING=utf-8 -- \
-  'C:\Users\14433\AppData\Local\Programs\Python\Python311\python.exe' \
-  'C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes5\smart_search_server.py'
+  '<python>' \
+  '<仓库路径>\smart_search_server.py'
 ```
 
 `timeout` 没有对应参数，随后手改 `mcp.json` 补上；`-l` / `--local` 则写当前项目的 `.pi/mcp.json`。
@@ -84,8 +84,8 @@ mcp__smart_search__smart_search(query, max_results=5, top_k=3, days=0, min_score
 会话里还没加载 MCP 工具时（刚注册完服务器、没 `/reload`，或 exposure 不是 `direct`），用 `scripts/call.py` 走同一个服务器和同一个工具，参数写法照上面那行：
 
 ```bash
-"/mnt/c/Users/14433/AppData/Local/Programs/Python/Python311/python.exe" \
-  'C:\Users\14433\.agents\skills\smart-search\scripts\call.py' '查询词' '{"top_k":5,"days":1}'
+"/path/to/python" \
+  '<仓库路径>\scripts\call.py' '查询词' '{"top_k":5,"days":1}'
 ```
 
 ## 返回

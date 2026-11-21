@@ -1,0 +1,6 @@
+# 统一用 LF，避免 Windows 下 checkout 出 CRLF 让 .sh 跑不起来
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.png binary
+*.gguf binary

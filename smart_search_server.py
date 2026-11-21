@@ -7,7 +7,8 @@ Tavily 联网搜索 → BGE cross-encoder rerank → LLM 去噪整理 → 固定
 工程能力(概要): 全异步化 + 连接池; 指数退避重试; BGE 就绪 TTL;
 参数 clamp; rerank 截断分批; 引擎/整理结果缓存(LRU+TTL); 内容级去重
 (difflib) + 站点约束 + 质量源保底; 短摘要正文补全; LLM 整理(DeepSeek, 默认关闭 thinking 以控延迟与预算)。
-仅依赖本地 :19002 重排服务（不再需要 :19001 嵌入）。
+重排服务（默认本机 :19002）是可选项：未部署时自动降级为搜索引擎原始顺序，
+置 SMART_SEARCH_RERANK_REQUIRED=1 可改为强制要求。所有外部依赖走环境变量，见 .env.example。
 """
 import asyncio
 import copy
@@ -29,9 +30,14 @@ from mcp.server import Server
 
 # ── 配置 ──────────────────────────────────────────────────────────
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
-RERANK_URL = "http://127.0.0.1:19002/v1/rerank"
-RERANK_MODEL = "bge-reranker-v2-m3"
-TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+TAVILY_SEARCH_URL = os.environ.get("SMART_SEARCH_TAVILY_URL", "https://api.tavily.com/search")
+
+# 重排服务（可选）。默认指向本机 llama.cpp + bge-reranker-v2-m3 的 /v1/rerank。
+# 不部署重排服务时把 SMART_SEARCH_RERANK_REQUIRED 留空（默认 0）即可，搜索会降级为
+# 搜索引擎原始顺序；置 1 则重排不可用时直接报错，不做降级。
+RERANK_URL = os.environ.get("SMART_SEARCH_RERANK_URL", "http://127.0.0.1:19002/v1/rerank")
+RERANK_MODEL = os.environ.get("SMART_SEARCH_RERANK_MODEL", "bge-reranker-v2-m3")
+RERANK_REQUIRED = os.environ.get("SMART_SEARCH_RERANK_REQUIRED", "0").strip().lower() in ("1", "true", "yes", "on")
 
 TAVILY_TIMEOUT = 30            # Tavily 请求超时（秒）
 BGE_TIMEOUT = 120              # BGE 请求超时（秒）
@@ -66,12 +72,9 @@ QUALITY_SITES = [              # 质量源域名名单（社科场景默认值�
 ]
 
 # ── LLM 整理层（重排结果 → DeepSeek 去噪精简，2026-08-29 新增） ──
-LLM_API_URL = "https://api.deepseek.com/chat/completions"
-LLM_API_KEY = os.environ.get(
-    "SMART_SEARCH_LLM_API_KEY",
-    "",   # 与 TAVILY_API_KEY 同口径: 环境变量优先, 否则内置默认
-)
-LLM_MODEL = "deepseek-v4-flash"
+LLM_API_URL = os.environ.get("SMART_SEARCH_LLM_URL", "https://api.deepseek.com/chat/completions")
+LLM_API_KEY = os.environ.get("SMART_SEARCH_LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("SMART_SEARCH_LLM_MODEL", "deepseek-v4-flash")
 LLM_TIMEOUT = 60               # LLM 请求超时（秒）: v4-flash 是推理模型, 长输入耗时更长
 LLM_RETRIES = 1                # 超时/5xx 重试次数（整理失败最终仍降级为列表）
 LLM_MAX_RESULTS = 10           # 送入 LLM 的结果条数上限
@@ -101,8 +104,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("smart-search")
 
-if not os.environ.get("TAVILY_API_KEY"):
-    logger.warning("TAVILY_API_KEY 未通过环境变量配置，正在使用内置默认值，请注意安全")
+if not TAVILY_API_KEY:
+    logger.error("未配置 TAVILY_API_KEY，搜索请求会失败。请在 MCP 客户端的环境变量里设置它（见 .env.example）")
+if not LLM_API_KEY:
+    logger.warning("未配置 SMART_SEARCH_LLM_API_KEY，LLM 整理层将降级为返回原始 JSON 列表")
 
 server = Server("smart-search")
 
@@ -119,14 +124,16 @@ async def _wait_for_bge() -> bool:
     if _bge_ready_until > time.monotonic():
         return True
     health_url = RERANK_URL.replace("/v1/rerank", "/health")
-    for attempt in range(BGE_WAIT):
+    # 重排非必需时只探 2 秒，避免没部署重排服务的机器每次搜索白等 8 秒
+    max_attempt = BGE_WAIT if RERANK_REQUIRED else min(BGE_WAIT, 2)
+    for attempt in range(max_attempt):
         try:
             await asyncio.to_thread(_http.get, health_url, timeout=2)
             _bge_ready_until = time.monotonic() + BGE_READY_TTL
             return True
         except requests.RequestException:
             if attempt == 0:
-                logger.warning("等待 BGE(rerank) 就绪，最多 %ss...", BGE_WAIT)
+                logger.warning("等待 BGE(rerank) 就绪，最多 %ss...", max_attempt)
             elif attempt % 5 == 4:
                 logger.info("BGE(rerank) 等待中... %ss", attempt + 1)
             await asyncio.sleep(1)
@@ -564,7 +571,21 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
     # 全量精排，再按相关性过滤（不限定 top_n，保证 min_score 判断真正覆盖所有结果）
     ranked = await rerank_documents(query, documents, top_n=None)
     if not ranked:
-        return _text({"error": "BGE 重排服务不可用或无有效结果"})
+        if RERANK_REQUIRED:
+            return _text({"error": "重排服务不可用或无有效结果"})
+        # 没部署重排服务：保留搜索引擎原始顺序，分数按顺序递减以维持排序稳定
+        logger.warning("重排服务不可用(%s)，本次降级为搜索引擎原始顺序", RERANK_URL)
+        ranked = [
+            {
+                "score": round(1.0 - i * 0.001, 4),
+                "title": d.get("title", ""),
+                "url": d.get("url", ""),
+                "content": d["text"],
+                "published_date": d.get("published_date", ""),
+                "rank": i,
+            }
+            for i, d in enumerate(documents, 1)
+        ]
 
     # 净化：内容级去重 + 站点约束（按分数降序保留，0.95 相似度视为转载）
     ranked = await dedup_content_and_site(ranked)
@@ -607,7 +628,7 @@ async def handle_list_tools() -> list[types.Tool]:
         types.Tool(
             name="smart_search",
             description="统一搜索工具（原 smart_search / deep_search / rag_search 合并）。"
-                        "Tavily 联网搜索，BGE cross-encoder 相关性重排，"
+                        "Tavily 联网搜索，可选 BGE cross-encoder 相关性重排（未部署则保持原始顺序），"
                         "只显示相关性大于 min_score（默认 0.3）的结果；"
                         "结果经内容级去重、站点约束与质量源保底净化；"
                         "topic=news（或 topic=auto 且 days>0）走新闻检索，结果带发布时间、"

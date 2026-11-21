@@ -1,6 +1,6 @@
 # smart-search 运维细节
 
-服务器脚本：`C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes5\smart_search_server.py`（Cherry Studio 与本机 pi 共用同一份，改完两边都变）。Cherry Studio 侧的注册是 `mcp_server` 表里 `name=smart-search`、`command=python`、args 指向这个脚本，与 pi 的 `mcp.json` 互不影响。
+服务器脚本：`<仓库路径>\smart_search_server.py`（Cherry Studio 与本机 pi 共用同一份，改完两边都变）。Cherry Studio 侧的注册是 `mcp_server` 表里 `name=smart-search`、`command=python`、args 指向这个脚本，与 pi 的 `mcp.json` 互不影响。
 
 ## pi 侧参考
 
@@ -18,10 +18,10 @@ pi 的 MCP 行为（exposure 语义、配置项默认值、生效时机、常驻
 启停与自检（`py` 是 Windows 的 Python 启动器；在 WSL 里换成 Windows 侧 python.exe 的完整路径）：
 
 ```bat
-py C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_tool.py status
-py C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_tool.py start rerank
-py C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_tool.py test
-py C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_tool.py log rerank
+py <BGE 目录>\bge_tool.py status
+py <BGE 目录>\bge_tool.py start rerank
+py <BGE 目录>\bge_tool.py test
+py <BGE 目录>\bge_tool.py log rerank
 ```
 
 BGE 监听 `0.0.0.0`，所以 Windows 与 WSL 都能连；健康检查地址固定用 `127.0.0.1:19002/health`（正常返回 `{"status":"ok"}`）。
@@ -84,7 +84,7 @@ BGE 监听 `0.0.0.0`，所以 Windows 与 WSL 都能连；健康检查地址固�
 ## 日志与排障
 
 - 服务器自身的 `logging` 写 stderr，由拉起方接管。pi 侧在连接失败时于 `pi mcp list` / `/mcp` 显示 stderr 尾部；Cherry Studio 收在 `...\Data\logs\`。关键行：`LLM 整理失败, 降级为列表输出`、`等待 BGE(rerank) 就绪`、`BGE(rerank) 连接超时`。
-- BGE 进程日志：`C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_rerank.log`。
+- BGE 进程日志：`<BGE 目录>\bge_rerank.log`。
 
 | 症状 | 根因 | 处置 |
 |------|------|------|
@@ -98,7 +98,7 @@ BGE 监听 `0.0.0.0`，所以 Windows 与 WSL 都能连；健康检查地址固�
 
 ## 备份与回滚
 
-改服务器脚本前先备份：`copy smart_search_server.py smart_search_server.py.bak-<日期>`，同目录已有一批 `.bak-20260829*` 历史版本。回滚就是覆盖回主文件名，注册信息不用动。脚本的历史设计文档与运维手册另存于 `C:\Users\14433\Desktop\新建文件夹\pi-agent-plugins\skills\user\projects\smart-search_20260916\`。
+改服务器脚本前先备份：`copy smart_search_server.py smart_search_server.py.bak-<日期>`，同目录已有一批 `.bak-20260829*` 历史版本。回滚就是覆盖回主文件名，注册信息不用动。脚本的历史设计文档与运维手册另存于 `<你的目录>\Desktop\新建文件夹\pi-agent-plugins\skills\user\projects\smart-search_20260916\`。
 
 ## 安全
 

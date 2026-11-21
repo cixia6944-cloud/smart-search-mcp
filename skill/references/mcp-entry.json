@@ -1,16 +1,19 @@
 {
   "mcpServers": {
     "smart-search": {
-      "command": "C:\\Users\\14433\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+      "command": "python",
       "args": [
-        "C:\\Users\\14433\\AppData\\Roaming\\CherryStudio\\Data\\Agents\\ogsldhes5\\smart_search_server.py"
+        "/path/to/smart-search-mcp/smart_search_server.py"
       ],
       "env": {
         "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
+        "PYTHONIOENCODING": "utf-8",
+        "TAVILY_API_KEY": "tvly-xxxxxxxx",
+        "SMART_SEARCH_LLM_API_KEY": "sk-xxxxxxxx",
+        "SMART_SEARCH_LLM_THINKING": "0"
       },
       "exposure": "direct",
-      "description": "联网搜索：Tavily 检索 + 本地 BGE 精排 + DeepSeek 整理，返回带来源编号的整理结果",
+      "description": "联网搜索：Tavily 检索 + 可选重排 + LLM 整理，返回带来源编号的整理结果",
       "timeout": 180
     }
   }

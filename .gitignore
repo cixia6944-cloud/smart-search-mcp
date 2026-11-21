@@ -1,18 +1,26 @@
 # Python 缓存
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
 
-# 本地备份与日志（原机保留了 smart_search_server.py.bak-2026*）
+# 本地备份与日志
 *.bak
 *.bak-*
 *.log
 
-# 密钥与本机配置：只保留 example/模板文件
+# 密钥与本机配置：模板文件要保留
 .env
 .env.*
+!.env.example
 *.key
 mcp.json
 
 # 编辑器 / 系统
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/

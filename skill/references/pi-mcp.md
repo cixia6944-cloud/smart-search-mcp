@@ -14,13 +14,13 @@ pi 的安装包里自带完整文档与类型定义，行为以它们为准，�
 | 扩展注册工具时的 exposure | `<pi包>\docs\extensions.md`（`### Tool exposure`） |
 | 某个版本改了什么 | `<pi包>\CHANGELOG.md`（文件很大，按版本号定位） |
 
-`<pi包>` = `C:\Users\14433\AppData\Roaming\npm\node_modules\@earendil-works\pi-coding-agent`。
+`<pi包>` = `<你的目录>\AppData\Roaming\npm\node_modules\@earendil-works\pi-coding-agent`。
 
 要实证工具名这类可执行的事实，直接 import 安装包里的函数跑一遍：
 
 ```bash
 node --input-type=module -e "
-const t = await import('file:///C:/Users/14433/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/tools.js');
+const t = await import('file:///C:/Users/<you>/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/tools.js');
 console.log(t.createMcpToolName('smart-search','smart_search'));   // mcp__smart_search__smart_search
 "
 ```

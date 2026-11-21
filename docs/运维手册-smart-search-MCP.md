@@ -9,7 +9,7 @@
 
 | 项目 | 值 |
 |---|---|
-| 服务器脚本 | `C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes5\smart_search_server.py`（616 行） |
+| 服务器脚本 | `<仓库路径>\smart_search_server.py`（616 行） |
 | MCP 注册名 | `smart-search`（stdio 类型） |
 | 对外工具 | `smart_search`（唯一，统一搜索入口） |
 | 联网搜索 | Tavily API（`https://api.tavily.com/search`），单引擎（博查已于 2026-08-29 删除） |
@@ -53,15 +53,15 @@ Cherry Studio 智能体 → MCP 客户端（stdio 管道）→ smart_search_serv
 
 | 路径 | 作用 |
 |---|---|
-| `...\Agents\ogsldhes5\smart_search_server.py` | 服务器主程序（唯一入口，2026-08-29 精简重构版） |
-| `...\Agents\ogsldhes5\smart_search_server.py.bak-20260829c` | 精简重构前备份（含 include_chunks + 嵌入去重，回滚用） |
-| `...\Agents\ogsldhes5\smart_search_server.py.bak-20260829b` | LLM 整理层接入前备份 |
-| `...\Agents\ogsldhes5\smart_search_server.py.bak-20260829` | 删博查前备份（双引擎版） |
-| `...\Agents\ogsldhes5\smart_search_server.py.bak-20260813/16/18` | 更早历史备份（确认新版稳定后可清理） |
+| `<仓库路径>\smart_search_server.py` | 服务器主程序（唯一入口，2026-08-29 精简重构版） |
+| `<仓库路径>\smart_search_server.py.bak-20260829c` | 精简重构前备份（含 include_chunks + 嵌入去重，回滚用） |
+| `<仓库路径>\smart_search_server.py.bak-20260829b` | LLM 整理层接入前备份 |
+| `<仓库路径>\smart_search_server.py.bak-20260829` | 删博查前备份（双引擎版） |
+| `<仓库路径>\smart_search_server.py.bak-20260813/16/18` | 更早历史备份（确认新版稳定后可清理） |
 | `...\Data\cherrystudio.sqlite`（表 `mcp_server`，id=308244fd-...） | MCP 注册表（注册方式未变，无需动） |
-| `C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\llama-server\` | llama-server.exe + BGE GGUF 模型（本服务器只用 reranker 那个） |
-| `C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\BGE启动.bat` | BGE 服务启停/状态/显存（原独立管理工具 2026-10-18 已被取代，逻辑并入 `bge_tool.py`） |
-| `C:\Users\14433\自启动工具\启动社科知识库MCP.bat` | 预热 BGE 的便捷入口（okf MCP 用） |
+| `<BGE 目录>\llama-server\` | llama-server.exe + BGE GGUF 模型（本服务器只用 reranker 那个） |
+| `<BGE 目录>\BGE启动.bat` | BGE 服务启停/状态/显存（原独立管理工具 2026-10-18 已被取代，逻辑并入 `bge_tool.py`） |
+| `<自启动工具目录>\启动社科知识库MCP.bat` | 预热 BGE 的便捷入口（okf MCP 用） |
 
 > ⚠️ 2026-10-18 已废弃：okf 知识库连同其 MCP 已删除，本节仅存档。
 
@@ -94,7 +94,7 @@ Cherry Studio 智能体 → MCP 客户端（stdio 管道）→ smart_search_serv
 
 ```
 mcp_server 表: name=smart-search, type=stdio, command=python,
-args=["...\ogsldhes5\smart_search_server.py"], long_running=1, timeout=240, is_active=1
+args=["<仓库路径>\smart_search_server.py"], long_running=1, timeout=240, is_active=1
 ```
 
 ### 4.2 重启流程（改代码后生效）
@@ -104,7 +104,7 @@ Cherry Studio 设置 → MCP 服务器 → smart-search → 停用再启用（�
 ### 4.3 手动测试
 
 ```bat
-echo. | python "C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes5\smart_search_server.py"
+echo. | python "<仓库路径>\smart_search_server.py"
 ```
 
 打印 WARNING（key 用内置默认）后因 stdin 关闭退出、无 traceback 即正常。
@@ -191,13 +191,13 @@ echo. | python "C:\Users\14433\AppData\Roaming\CherryStudio\Data\Agents\ogsldhes
 ### 7.1 日志在哪
 
 - 服务器自身：`logging` 输出 stderr，由 Cherry Studio 捕获（`...\Data\logs\`）。关键日志：`LLM 整理失败, 降级为列表输出`、`等待 BGE(rerank) 就绪`。
-- BGE 进程日志：`C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\bge_rerank.log`。
+- BGE 进程日志：`<BGE 目录>\bge_rerank.log`。
 
 ### 7.2 常见故障对照表
 
 | 症状 | 根因 | 处置 |
 |---|---|---|
-| 返回 "BGE 重排服务不可用或无有效结果" | `:19002` 未监听 / 模型未加载 | `curl 127.0.0.1:19002/health`；跑 `C:\Users\14433\自启动工具\本地BGE MinerU gemma2服务\BGE\BGE启动.bat`（选项 1 = 启动全部）|
+| 返回 "BGE 重排服务不可用或无有效结果" | `:19002` 未监听 / 模型未加载 | `curl 127.0.0.1:19002/health`；跑 `<BGE 目录>\BGE启动.bat`（选项 1 = 启动全部）|
 | 返回 "搜索工具无该结果" | 无结果 或 全部低于 min_score | 调低 `min_score`（如 0.2）重试；换措辞 |
 | 返回 JSON 而非整理文本 | LLM 失败（超时/401/余额）或 key 为空 | 看 stderr 日志 `LLM 整理失败`；查 DeepSeek 控制台；确认 key |
 | 整理报模型不存在（HTTP 400） | `LLM_MODEL` 名失效 | 按 DeepSeek 报错提示的可用模型名改常量 |
