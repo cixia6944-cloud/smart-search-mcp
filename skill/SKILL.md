@@ -2,8 +2,8 @@
 name: smart-search
 version: 1.2.0
 description: >
-  接通并调用本机的 smart-search 搜索引擎 MCP 服务器：Tavily 联网搜索 → 本地 BGE 重排 →
-  DeepSeek 去噪整理。含 pi 侧 mcp.json 注册（exposure / description / timeout）、
+  接通并调用本机的 smart-search 搜索引擎 MCP 服务器：Tavily/Exa/知乎 多引擎搜索 → 可选 BGE 重排 →
+  LLM 去噪整理。含 pi 侧 mcp.json 注册（exposure / description / timeout）、
   :19002 重排服务体检、参数与返回格式。
   用户要联网搜索、查最新资料、核实事实，或遇到「BGE 重排服务不可用」「搜索工具无该结果」，
   或要在这台机器上添加 / 修复 / 调整搜索 MCP 时使用。
@@ -11,7 +11,7 @@ description: >
 
 # 联网搜索（smart-search MCP）
 
-`mcp__smart_search__smart_search` 是本机的联网搜索入口，链路：Tavily 搜索 → 本地 BGE-Reranker-v2-M3 精排 → difflib 去重 + 站点约束 + 质量源保底 → 短摘要补正文 → DeepSeek 整理为「整理 / 推荐关键词 / 来源」。拿到的是整理后文本，不是原始列表。
+`mcp__smart_search__smart_search` 是本机的联网搜索入口，链路：Tavily/Exa/知乎 多引擎并发 → 合并去重与轮转交错 → 本地 BGE-Reranker-v2-M3 精排（可选）→ difflib 去重 + 站点约束 + 质量源保底 → 短摘要补正文 → LLM 整理为「整理 / 推荐关键词 / 来源」。拿到的是整理后文本，不是原始列表。
 
 ## 本机常量
 
@@ -99,7 +99,7 @@ LLM 整理失败（超时、401、余额不足、模型名失效）时降级为�
 | 返回 | 含义 | 处置 |
 |------|------|------|
 | `搜索工具无该结果` | 无结果、正文清洗后为空，或全部低于 `min_score` | 换措辞，或把 `min_score` 降到 0.2；时效查询还要确认走的是 news 模式 |
-| `BGE 重排服务不可用或无有效结果` | `:19002` 没起或超时 | 起了再重试，见下面体检 |
+| `重排服务不可用或无有效结果` | 仅在 `SMART_SEARCH_RERANK_REQUIRED=1` 时出现：`:19002` 没起或超时 | 起了再重试，或把该变量改回 0 走降级 |
 | `网络请求失败: …` | Tavily 超时 / 断网 / key 失效 | 重试；持续失败查 key |
 | 返回降级 JSON | DeepSeek 侧问题 | 结果可用；恢复整理层见 [references/operations.md](references/operations.md) |
 | pi 侧报工具超时（非上述 JSON） | `mcp.json` 的 `timeout` 被改回默认了 | 抬回 180 再重试，见「接通」 |

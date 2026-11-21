@@ -1,19 +1,30 @@
 """
 smart_search MCP Server
-Tavily 联网搜索 → BGE cross-encoder rerank → LLM 去噪整理 → 固定格式输出
+Tavily + Exa + 知乎 多源联网搜索 → BGE cross-encoder rerank → LLM 去噪整理 → 固定格式输出
 
 职责: 联网搜索 + 相关性过滤 + LLM 去噪整理。原 compress / rag_search 系列能力已移除。
 
-工程能力(概要): 全异步化 + 连接池; 指数退避重试; BGE 就绪 TTL;
+工程能力(概要): 多引擎并发检索(未配置凭据的源自动剔除, 单源失败降级为空不拖垮整体)
++ 全异步化 + 连接池; 指数退避重试; BGE 就绪 TTL;
 参数 clamp; rerank 截断分批; 引擎/整理结果缓存(LRU+TTL); 内容级去重
 (difflib) + 站点约束 + 质量源保底; 短摘要正文补全; LLM 整理(DeepSeek, 默认关闭 thinking 以控延迟与预算)。
-重排服务（默认本机 :19002）是可选项：未部署时自动降级为搜索引擎原始顺序，
-置 SMART_SEARCH_RERANK_REQUIRED=1 可改为强制要求。所有外部依赖走环境变量，见 .env.example。
+
+外部依赖全部走环境变量，见 .env.example：
+- 搜索引擎：Tavily 必填；Exa、知乎可选，未配置的源自动剔除
+- 重排服务（默认本机 :19002）可选：未部署时降级为引擎原始顺序，
+  置 SMART_SEARCH_RERANK_REQUIRED=1 改为强制要求
+- LLM 整理层可选：不配 key 则跳过整理，直接返回 JSON 列表
 """
 import asyncio
 import copy
+import ctypes
 import difflib
-from datetime import datetime
+from datetime import datetime, timedelta
+
+try:  # 仅 Windows 的凭据管理器要用；Linux/macOS 上这个导入会失败，不能让它拖垮整个模块
+    from ctypes import wintypes
+except (ImportError, ValueError):  # pragma: no cover - 平台差异
+    wintypes = None  # type: ignore[assignment]
 import json
 import logging
 import os
@@ -29,15 +40,25 @@ import mcp.types as types
 from mcp.server import Server
 
 # ── 配置 ──────────────────────────────────────────────────────────
-TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
+TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 TAVILY_SEARCH_URL = os.environ.get("SMART_SEARCH_TAVILY_URL", "https://api.tavily.com/search")
 
 # 重排服务（可选）。默认指向本机 llama.cpp + bge-reranker-v2-m3 的 /v1/rerank。
-# 不部署重排服务时把 SMART_SEARCH_RERANK_REQUIRED 留空（默认 0）即可，搜索会降级为
-# 搜索引擎原始顺序；置 1 则重排不可用时直接报错，不做降级。
+# 不部署时留 SMART_SEARCH_RERANK_REQUIRED=0（默认），搜索降级为引擎原始顺序。
 RERANK_URL = os.environ.get("SMART_SEARCH_RERANK_URL", "http://127.0.0.1:19002/v1/rerank")
 RERANK_MODEL = os.environ.get("SMART_SEARCH_RERANK_MODEL", "bge-reranker-v2-m3")
 RERANK_REQUIRED = os.environ.get("SMART_SEARCH_RERANK_REQUIRED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+# ── 多引擎配置（2026-11-19 新增: Exa + 知乎） ──────────────────────
+EXA_API_KEY = os.environ.get("EXA_API_KEY", "").strip()
+EXA_CRED_TARGET = "exa:api-key"   # Windows 凭据管理器条目（hub 起子进程时不注入此环境变量）
+EXA_SEARCH_URL = "https://api.exa.ai/search"
+EXA_TIMEOUT = 30
+ZHIHU_ACCESS_SECRET = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()  # 跨平台首选；非 Windows 只能走它
+ZHIHU_CRED_TARGET = "zhihu-cli:access-secret"   # Windows 凭据管理器条目名
+ZHIHU_SEARCH_URL = "https://developer.zhihu.com/api/v1/content/zhihu_search"
+ZHIHU_TIMEOUT = 30
+MAX_POOL_FACTOR = 2            # 候选池 = max_results * 该倍数（多源合并后先粗筛，交给 rerank 精排）
 
 TAVILY_TIMEOUT = 30            # Tavily 请求超时（秒）
 BGE_TIMEOUT = 120              # BGE 请求超时（秒）
@@ -72,9 +93,9 @@ QUALITY_SITES = [              # 质量源域名名单（社科场景默认值�
 ]
 
 # ── LLM 整理层（重排结果 → DeepSeek 去噪精简，2026-08-29 新增） ──
-LLM_API_URL = os.environ.get("SMART_SEARCH_LLM_URL", "https://api.deepseek.com/chat/completions")
-LLM_API_KEY = os.environ.get("SMART_SEARCH_LLM_API_KEY", "")
-LLM_MODEL = os.environ.get("SMART_SEARCH_LLM_MODEL", "deepseek-v4-flash")
+LLM_API_URL = os.environ.get("SMART_SEARCH_LLM_API_URL", "https://api.deepseek.com/chat/completions").strip()
+LLM_API_KEY = os.environ.get("SMART_SEARCH_LLM_API_KEY", "").strip()
+LLM_MODEL = os.environ.get("SMART_SEARCH_LLM_MODEL", "deepseek-chat").strip()
 LLM_TIMEOUT = 60               # LLM 请求超时（秒）: v4-flash 是推理模型, 长输入耗时更长
 LLM_RETRIES = 1                # 超时/5xx 重试次数（整理失败最终仍降级为列表）
 LLM_MAX_RESULTS = 10           # 送入 LLM 的结果条数上限
@@ -105,7 +126,7 @@ logging.basicConfig(
 logger = logging.getLogger("smart-search")
 
 if not TAVILY_API_KEY:
-    logger.error("未配置 TAVILY_API_KEY，搜索请求会失败。请在 MCP 客户端的环境变量里设置它（见 .env.example）")
+    logger.error("未配置 TAVILY_API_KEY。它是最低要求：Exa / 知乎都是可选的，但一个引擎都没有就搜不了。见 .env.example")
 if not LLM_API_KEY:
     logger.warning("未配置 SMART_SEARCH_LLM_API_KEY，LLM 整理层将降级为返回原始 JSON 列表")
 
@@ -179,13 +200,224 @@ async def tavily_search(query: str, max_results: int = 10, days: int = 0,
     return data.get("results", [])
 
 
+# ── 搜索引擎（Exa / 知乎，2026-11-19 新增） ───────────────────────
+def _read_windows_credential(target: str) -> str | None:
+    """用 ctypes 直读 Windows 凭据管理器（零依赖）。非 Windows / 读不到返回 None。"""
+    if os.name != "nt" or wintypes is None:
+        return None
+    class _CREDENTIAL(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR),
+        ]
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                       ctypes.POINTER(ctypes.POINTER(_CREDENTIAL))]
+        advapi32.CredReadW.restype = wintypes.BOOL
+        pcred = ctypes.POINTER(_CREDENTIAL)()
+        if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+            return None
+        try:
+            size = pcred.contents.CredentialBlobSize
+            blob = ctypes.string_at(pcred.contents.CredentialBlob, size)
+        finally:
+            advapi32.CredFree(pcred)
+        for enc in ("utf-8", "utf-16-le"):
+            try:
+                s = blob.decode(enc).rstrip("\x00")
+                if s and s.isprintable():
+                    return s
+            except UnicodeDecodeError:
+                continue
+    except Exception as e:
+        logger.warning("读取 Windows 凭据失败 (%s): %s", target, e)
+    return None
+
+
+def _exa_key() -> str:
+    """Exa key: 环境变量优先，其次 Windows 凭据管理器（明文不落盘）。"""
+    return EXA_API_KEY or (_read_windows_credential(EXA_CRED_TARGET) or "")
+
+
+def _zhihu_secret() -> str:
+    """知乎 access secret：环境变量优先（跨平台），其次 Windows 凭据管理器。"""
+    return ZHIHU_ACCESS_SECRET or (_read_windows_credential(ZHIHU_CRED_TARGET) or "")
+
+
+async def exa_search(query: str, max_results: int = 10, days: int = 0,
+                     topic: str = "general") -> list[dict]:
+    """调用 Exa /search。业务错误不重试（retries=0），失败由 search_all_engines 隔离。"""
+    key = _exa_key()
+    if not key:
+        logger.warning("[Exa] 未读到 API key（环境变量与凭据管理器均无）")
+        return []
+    payload = {
+        "query": query,
+        "numResults": min(max_results, 100),
+        "type": "auto",
+        "contents": {"text": {"maxCharacters": 800}},
+    }
+    if days > 0:
+        payload["startPublishedDate"] = (datetime.now() - timedelta(days=days)).isoformat()
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    data = await _post_json(EXA_SEARCH_URL, payload, EXA_TIMEOUT, 0, "Exa", headers=headers)
+    cost = (data.get("costDollars") or {}).get("total")
+    results = [
+        {
+            "title": r.get("title") or "",
+            "url": r.get("url") or "",
+            "content": r.get("text") or "",
+            "published_date": r.get("publishedDate") or "",
+        }
+        for r in (data.get("results") or [])
+    ]
+    logger.info("Exa 返回 %d 条 (costDollars.total=%s)", len(results), cost)
+    return results
+
+
+async def zhihu_search(query: str, max_results: int = 10, days: int = 0,
+                       topic: str = "general") -> list[dict]:
+    """调用知乎开放平台 zhihu_search（GET）。Count 硬上限 10；Code!=0 视为业务错误，不重试。"""
+    secret = _zhihu_secret()   # 每次调用现取，不缓存
+    if not secret:
+        logger.warning("[Zhihu] 未读到凭据（环境变量 ZHIHU_ACCESS_SECRET 与凭据管理器均无）")
+        return []
+    params = {"Query": query, "Count": min(max_results, 10)}
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "X-Request-Timestamp": str(int(time.time())),
+    }
+    resp = await asyncio.to_thread(
+        _http.get, ZHIHU_SEARCH_URL, params=params, headers=headers, timeout=ZHIHU_TIMEOUT
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    code = data.get("Code")
+    if code != 0:
+        # 30001=额度/频率限制, 20001=鉴权失败: 都不重试、不兜底
+        logger.warning("[Zhihu] 业务错误 Code=%s Message=%s", code, data.get("Message"))
+        return []
+    items = (data.get("Data") or {}).get("Items") or []
+    results = [
+        {
+            "title": it.get("Title") or "",
+            "url": it.get("Url") or "",
+            "content": it.get("ContentText") or "",
+            "published_date": "",
+        }
+        for it in items
+    ]
+    logger.info("Zhihu 返回 %d 条", len(results))
+    return results
+
+
+# ── 多源合并（URL 规范化去重 + 引擎轮转交错） ───────────────────────
+_DROP_QUERY_KEYS = {"ref", "from", "spm"}
+
+
+def _normalize_url(url: str) -> str:
+    """URL 规范化做去重 key: 小写 scheme/host、去 www.、去尾斜杠、丢 utm_*/ref/from/spm。"""
+    try:
+        p = urlparse((url or "").strip())
+        scheme = p.scheme.lower()
+        host = p.netloc.lower()
+        if not scheme and not host:      # 空串 / 纯路径: 不做去重键
+            return ""
+        if host.startswith("www."):
+            host = host[4:]
+        path = p.path.rstrip("/")
+        kept = []
+        for pair in p.query.split("&"):
+            if not pair:
+                continue
+            k = pair.split("=", 1)[0].lower()
+            if k.startswith("utm_") or k in _DROP_QUERY_KEYS:
+                continue
+            kept.append(pair)
+        query = "&".join(kept)
+        return f"{scheme}://{host}{path}" + (f"?{query}" if query else "")
+    except Exception:
+        return (url or "").strip()
+
+
+def merge_dedupe(results: list[dict]) -> list[dict]:
+    """保序去重（先出现者保留），空 url 丢弃。"""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for r in results:
+        key = _normalize_url(r.get("url", "") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def _engine_fingerprint() -> tuple:
+    """可用引擎指纹: 配置变化时旧缓存自动失效（凭据读不到按不可用计）。"""
+    return (bool(TAVILY_API_KEY), bool(_exa_key()),
+            bool(_zhihu_secret()))
+
+
+async def search_all_engines(query: str, max_results: int = 10, days: int = 0,
+                             topic: str = "general", include_zhihu: bool = True) -> list[dict]:
+    """可用引擎并发搜索 → 逐源去重 → 轮转交错 → 全局去重 → 截断候选池。
+    单源异常只记 warning 并计为空，不影响其余源。"""
+    engines: list[tuple[str, object]] = []
+    if TAVILY_API_KEY:
+        engines.append(("Tavily", tavily_search))
+    if _exa_key():
+        engines.append(("Exa", exa_search))
+    if include_zhihu and _zhihu_secret():
+        engines.append(("Zhihu", zhihu_search))
+    if not engines:
+        logger.warning("无可用搜索引擎（Tavily/Exa/知乎均未配置）")
+        return []
+
+    outcomes = await asyncio.gather(
+        *(fn(query, max_results, days, topic) for _, fn in engines),
+        return_exceptions=True,
+    )
+    per_engine: list[list[dict]] = []
+    for (name, _), out in zip(engines, outcomes):
+        if isinstance(out, BaseException):
+            logger.warning("[%s] 失败: %s", name, out)
+            per_engine.append([])
+            continue
+        items = merge_dedupe(out or [])
+        logger.info("[%s] 返回 %d 条", name, len(items))
+        per_engine.append(items)
+
+    # 引擎轮转交错: 各源轮流取 1 条，保证单源强势时不挤占其他源；交叉去重
+    seen: set[str] = set()
+    interleaved: list[dict] = []
+    depth = max((len(x) for x in per_engine), default=0)
+    for i in range(depth):
+        for items in per_engine:
+            if i >= len(items):
+                continue
+            key = _normalize_url(items[i].get("url", "") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            interleaved.append(items[i])
+
+    merged = merge_dedupe(interleaved)
+    return merged[:min(len(merged), max_results * MAX_POOL_FACTOR)]
+
+
 # ── 引擎结果缓存（LRU + TTL） ────────────────────────────────────
 _search_cache: OrderedDict[tuple, tuple[float, list[dict]]] = OrderedDict()
 
 
 def _get_cached(query: str, max_results: int, days: int, topic: str) -> list[dict] | None:
-    """命中且未过期返回结果深拷贝；否则 None。"""
-    key = (query, max_results, days, topic)
+    """命中且未过期返回结果深拷贝；否则 None。key 拼引擎指纹，配置变化即失效。"""
+    key = (query, max_results, days, topic) + _engine_fingerprint()
     hit = _search_cache.get(key)
     if hit is None:
         return None
@@ -198,7 +430,7 @@ def _get_cached(query: str, max_results: int, days: int, topic: str) -> list[dic
 
 
 def _set_cached(query: str, max_results: int, days: int, topic: str, value: list[dict]) -> None:
-    key = (query, max_results, days, topic)
+    key = (query, max_results, days, topic) + _engine_fingerprint()
     _search_cache[key] = (time.monotonic() + SEARCH_CACHE_TTL, value)
     _search_cache.move_to_end(key)
     while len(_search_cache) > SEARCH_CACHE_MAX:
@@ -504,6 +736,24 @@ def clean_content(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def _is_cjk_query(query: str) -> bool:
+    """查询是否以中文为主：汉字占非空白字符 >= 15%。
+
+    用于 _smart_search 的双路径分流：
+      - 中文查询 -> 三源并发 + BGE 重排（本机 BGE 对中文对打分可靠）
+      - 英文查询 -> 英文直搜（Tavily+Exa，跳过 BGE，保留引擎原始相关性排序）
+    背景（2026-11-19 实测）：本机 BGE 部署对英文 query 系统性低分，同一批
+    Exa 返回的 Anthropic/OpenAI 官方文档，英文 query 打分 -0.5~-2.9（全被
+    min_score 过滤），中文 query 反而 0.5~1.8。而 Exa 英文原始排序本身很准
+    （前三条常是官方一手文档），故英文查询直出不重排更可靠。
+    """
+    q = "".join(ch for ch in (query or "") if not ch.isspace())
+    if not q:
+        return False
+    cjk = sum(1 for ch in q if "一" <= ch <= "鿿")
+    return cjk / len(q) >= 0.15
+
+
 def _build_documents(raw_results: list[dict]) -> list[dict]:
     """从引擎结果中提取有正文的文档（正文经 clean_content 清洗，同时作用于重排打分与返回内容）。"""
     documents = []
@@ -524,11 +774,25 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, v))
 
 
-def _clamp_float(value, default: float) -> float:
+def _clamp_float(value, default: float, lo: float = -1e9, hi: float = 1e9) -> float:
+    """float 参数校验，非法 / 越界 / NaN 自动归位。
+
+    2026-11-01 修：原来只做 float() 转换、不夹范围。min_score 传 -999 等于「全留」，
+    传 1e9 等于「全丢」，两种情况都不报错，只表现为「没过滤」或「结果为空」，很难查。
+    BGE rerank 分是 logits 尺度（实测正常区间约 -15 ~ +15），±100 已经足够宽。
+    """
     try:
-        return float(value)
+        v = float(value)
     except (TypeError, ValueError):
         return default
+    if v != v:                      # NaN：和任何数比较都是 False，会静默清空结果
+        logger.warning("参数 %r 是 NaN，按默认值 %g 处理", value, default)
+        return default
+    if v < lo or v > hi:
+        clamped = max(lo, min(hi, v))
+        logger.warning("参数 %g 越界 [%g, %g]，按 %g 处理", v, lo, hi, clamped)
+        return clamped
+    return v
 
 
 def _text(payload: dict | list) -> list[types.TextContent]:
@@ -542,13 +806,19 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
     max_results = _clamp_int(args.get("max_results"), 5, 1, TAVILY_MAX_RESULTS)
     top_k = _clamp_int(args.get("top_k"), 3, 1, max_results)
     days = _clamp_int(args.get("days"), 0, 0, 365)
-    min_score = _clamp_float(args.get("min_score"), 0.3)   # 默认 0.3：只保留强相关（rerank 分数为 logits 尺度）
+    min_score = _clamp_float(args.get("min_score"), 0.3, -100.0, 100.0)   # 默认 0.3：只保留强相关（rerank 分数为 logits 尺度）
 
     # 检索模式: news 才有发布时间与时效过滤, general 适合深度/非新闻内容
     topic_arg = str(args.get("topic") or "auto").strip().lower()
     if topic_arg not in ("auto", "general", "news"):
         topic_arg = "auto"
     topic = "news" if (topic_arg == "news" or (topic_arg == "auto" and days > 0)) else "general"
+
+    # 查询语言分流：英文查询走「英文直搜」（Tavily+Exa，跳过 BGE 重排）。
+    # 本机 BGE 对英文 query 打分系统性偏低，Exa 原始排序反而更准，详见 _is_cjk_query。
+    english_direct = not _is_cjk_query(query)
+    # 没有重排分数时走这条分支：英文直搜（BGE 对英文打分系统性偏低）或重排服务不可用
+    no_rerank = english_direct
 
     # 引擎层缓存（键: query/max_results/days/topic；命中跳过外部 API）
     cache_key = (query, max_results, days, topic)
@@ -557,10 +827,10 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
         raw_results = cached
         cache_hit = True
     else:
-        try:
-            raw_results = await tavily_search(query, max_results, days, topic)
-        except requests.RequestException as e:
-            return _text({"error": f"网络请求失败: {str(e)}"})
+        raw_results = await search_all_engines(query, max_results, days, topic,
+                                               include_zhihu=not english_direct)
+        if not raw_results:
+            return _text({"error": "搜索工具无该结果"})
         _set_cached(query, max_results, days, topic, raw_results)
         cache_hit = False
 
@@ -568,35 +838,52 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
     if not documents:
         return _text({"error": "搜索工具无该结果"})
 
-    # 全量精排，再按相关性过滤（不限定 top_n，保证 min_score 判断真正覆盖所有结果）
-    ranked = await rerank_documents(query, documents, top_n=None)
-    if not ranked:
-        if RERANK_REQUIRED:
-            return _text({"error": "重排服务不可用或无有效结果"})
-        # 没部署重排服务：保留搜索引擎原始顺序，分数按顺序递减以维持排序稳定
-        logger.warning("重排服务不可用(%s)，本次降级为搜索引擎原始顺序", RERANK_URL)
-        ranked = [
-            {
-                "score": round(1.0 - i * 0.001, 4),
+    if english_direct:
+        # 英文直搜：保留引擎原始顺序（Exa/Tavily 的相关性排序），跳过 BGE。
+        # 结构对齐 rerank_documents 的产出，但不带 score —— 下游 dedup/LLM 都不依赖它。
+        ranked = [{
+            "title": d.get("title", ""),
+            "url": d.get("url", ""),
+            "content": d["text"],
+            "published_date": d.get("published_date", ""),
+        } for d in documents]
+        for i, r in enumerate(ranked, 1):
+            r["rank"] = i
+        logger.info("[EN直搜] 跳过 BGE 重排，按引擎原始顺序处理 %d 条", len(ranked))
+    else:
+        # 全量精排，再按相关性过滤（不限定 top_n，保证 min_score 判断真正覆盖所有结果）
+        ranked = await rerank_documents(query, documents, top_n=None)
+        if not ranked:
+            if RERANK_REQUIRED:
+                return _text({"error": "重排服务不可用或无有效结果"})
+            # 没部署重排服务：保留引擎原始顺序，不套 min_score（没有分数可比）
+            logger.warning("重排服务不可用(%s)，本次降级为引擎原始顺序", RERANK_URL)
+            ranked = [{
                 "title": d.get("title", ""),
                 "url": d.get("url", ""),
                 "content": d["text"],
                 "published_date": d.get("published_date", ""),
-                "rank": i,
-            }
-            for i, d in enumerate(documents, 1)
-        ]
+            } for d in documents]
+            for i, r in enumerate(ranked, 1):
+                r["rank"] = i
+            no_rerank = True
 
     # 净化：内容级去重 + 站点约束（按分数降序保留，0.95 相似度视为转载）
     ranked = await dedup_content_and_site(ranked)
 
-    # 只有相关性 > min_score 的结果才显示
-    kept = [r for r in ranked if r["score"] > min_score][:top_k]
-    if not kept:
-        return _text({"error": "搜索工具无该结果", "min_score": min_score})
-
-    # 质量源保底：被滤掉的高分质量源补入（最多 2 条，置于尾部，标注 source_boost）
-    results = quality_boost(ranked, kept)
+    if no_rerank:
+        # 没有重排分数，用引擎原始顺序 + 站点约束截断，不套 min_score
+        kept = ranked[:top_k]
+        if not kept:
+            return _text({"error": "搜索工具无该结果"})
+        results = kept
+    else:
+        # 只有相关性 > min_score 的结果才显示
+        kept = [r for r in ranked if r["score"] > min_score][:top_k]
+        if not kept:
+            return _text({"error": "搜索工具无该结果", "min_score": min_score})
+        # 质量源保底：被滤掉的高分质量源补入（最多 2 条，置于尾部，标注 source_boost）
+        results = quality_boost(ranked, kept)
 
     # 正文补全（只影响 content 字段，供 LLM 整理引用更充分的原文）
     await enhance_contents(results)
@@ -628,14 +915,17 @@ async def handle_list_tools() -> list[types.Tool]:
         types.Tool(
             name="smart_search",
             description="统一搜索工具（原 smart_search / deep_search / rag_search 合并）。"
-                        "Tavily 联网搜索，可选 BGE cross-encoder 相关性重排（未部署则保持原始顺序），"
+                        "多引擎并发检索（Tavily 必选，Exa / 知乎配置后自动加入），"
+                        "可选 BGE cross-encoder 相关性重排（未部署则保持引擎原始顺序），"
                         "只显示相关性大于 min_score（默认 0.3）的结果；"
                         "结果经内容级去重、站点约束与质量源保底净化；"
                         "topic=news（或 topic=auto 且 days>0）走新闻检索，结果带发布时间、"
                         "由 LLM 按当前时间核对时效；"
                         "默认由 LLM 去噪整理为「整理/推荐关键词/来源」固定格式，"
                         "LLM 不可用时降级为原始结果列表。"
-                        "如果没有任何相关结果，会明确回传“搜索工具无该结果”。",
+                        "如果没有任何相关结果，会明确回传“搜索工具无该结果”。"
+                        "查询为英文时自动走「英文直搜」：Tavily+Exa 并发、跳过 BGE 重排、"
+                        "按引擎原始相关性排序取 top_k，min_score 在该模式下不生效。",
             inputSchema={
                 "type": "object",
                 "properties": {
