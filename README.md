@@ -9,13 +9,14 @@
 
 | 问题 | 这里的处理 |
 |------|-----------|
-| 单一引擎覆盖不全（中文长尾 / 英文技术内容各有偏科） | Tavily + Exa + 知乎并发，配了几个就查几个，单源挂了不拖垮整体 |
+| 单一引擎覆盖不全（中文长尾 / 英文技术内容各有偏科） | Tavily + Exa + 知乎 + Brave 并发，配了几个就查几个，单源挂了不拖垮整体 |
 | 同一篇文章被多个站点转载，重复占位 | `difflib` 内容相似度 > 0.95 视为转载，只留一条 |
 | 一个站点霸屏 | 同域名最多保留 3 条（软约束） |
 | 摘要太短，LLM 引用不到关键信息 | 正文不足 300 字的条目，并发抓原页补齐 |
 | 权威源被相关性分数挤掉 | 质量源（gov.cn / edu.cn / cnki.net 等）保底补入 2 条 |
 
-最后交给 LLM 去噪整理成「整理 / 推荐关键词 / 来源」三段，论断后带 `[1]` 这样的来源编号。
+最后交给 LLM 去噪整理成「整理 / 推荐关键词 / 来源」三段，论断后带 `[1]` 这样的来源编号；
+需要更快或不想消耗模型额度时，可传 `synthesize=false` 跳过这一步。
 
 ## 处理管线
 
@@ -24,7 +25,7 @@ query
   │
   ├─ 语言分流：中文走重排，英文直搜（BGE 对英文 query 打分系统性偏低）
   │
-  ├─ 多引擎并发：Tavily / Exa / 知乎（按配置自动启用，单源失败只记 warning）
+  ├─ 多引擎并发：Tavily / Exa / 知乎 / Brave（按配置自动启用，单源失败只记 warning）
   │     └─ 逐源去重 → 轮转交错（防止单源霸屏）→ 全局去重 → 候选池
   │
   ├─ 相关性重排（可选，bge-reranker-v2-m3；未部署则保持引擎原始顺序）
@@ -103,6 +104,8 @@ python skill/scripts/call.py "数字乡村治理 最新政策" '{"top_k":5,"days
 | `TAVILY_API_KEY` | [Tavily](https://app.tavily.com)，免费额度 1000 次/月，最省事 |
 | `EXA_API_KEY` | [Exa](https://exa.ai)，英文检索质量好，配了之后英文查询会自动并发走它 |
 | `ZHIHU_ACCESS_SECRET` | 知乎开放平台 access secret。Windows 也可存进凭据管理器（条目 `zhihu-cli:access-secret`），其它平台只能用这个变量 |
+| `BRAVE_API_KEY` | [Brave Search](https://brave.com/search/api/)，40B 独立网页索引，中文支持好；1000 次/月 |
+| `BRAVE_PROXY` | Brave 国内需代理，例如 `http://127.0.0.1:10808`；留空则直连 |
 
 **没配的源会被自动跳过，不会报错。** 但一个都没有就搜不了。
 
@@ -144,6 +147,7 @@ smart_search(query, max_results=5, top_k=3, days=0, topic="auto", min_score=0.3)
 | `days` | 0 | 限定近 N 天，**只在 news 模式生效** |
 | `topic` | `auto` | `auto`（有 days 就走 news）/ `general` / `news` |
 | `min_score` | 0.3 | 相关性门槛。重排分数是 logits 尺度，可为负；结果太少就降到 0.2 |
+| `synthesize` | `true` | 是否用 LLM 整理；`false` 直接返回原始 JSON，跳过正文补全与模型调用 |
 
 两个要注意的地方：
 

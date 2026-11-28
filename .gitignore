@@ -19,6 +19,9 @@ dist/
 *.key
 mcp.json
 
+# 运行时状态（配额计数等，不入库）
+state/
+
 # 编辑器 / 系统
 .DS_Store
 Thumbs.db

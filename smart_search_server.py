@@ -1,6 +1,6 @@
 """
 smart_search MCP Server
-Tavily + Exa + 知乎 多源联网搜索 → BGE cross-encoder rerank → LLM 去噪整理 → 固定格式输出
+Tavily + Exa + 知乎 + Brave 多源联网搜索 → BGE cross-encoder rerank → LLM 去噪整理 → 固定格式输出
 
 职责: 联网搜索 + 相关性过滤 + LLM 去噪整理。原 compress / rag_search 系列能力已移除。
 
@@ -10,7 +10,7 @@ Tavily + Exa + 知乎 多源联网搜索 → BGE cross-encoder rerank → LLM �
 (difflib) + 站点约束 + 质量源保底; 短摘要正文补全; LLM 整理(DeepSeek, 默认关闭 thinking 以控延迟与预算)。
 
 外部依赖全部走环境变量，见 .env.example：
-- 搜索引擎：Tavily 必填；Exa、知乎可选，未配置的源自动剔除
+- 搜索引擎：Tavily 必填；Exa、知乎、Brave 可选，未配置的源自动剔除
 - 重排服务（默认本机 :19002）可选：未部署时降级为引擎原始顺序，
   置 SMART_SEARCH_RERANK_REQUIRED=1 改为强制要求
 - LLM 整理层可选：不配 key 则跳过整理，直接返回 JSON 列表
@@ -29,15 +29,19 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
 import mcp.server.stdio
 import mcp.types as types
 from mcp.server import Server
+
+BASE_DIR = Path(__file__).resolve().parent
 
 # ── 配置 ──────────────────────────────────────────────────────────
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
@@ -49,7 +53,7 @@ RERANK_URL = os.environ.get("SMART_SEARCH_RERANK_URL", "http://127.0.0.1:19002/v
 RERANK_MODEL = os.environ.get("SMART_SEARCH_RERANK_MODEL", "bge-reranker-v2-m3")
 RERANK_REQUIRED = os.environ.get("SMART_SEARCH_RERANK_REQUIRED", "0").strip().lower() in ("1", "true", "yes", "on")
 
-# ── 多引擎配置（2026-11-19 新增: Exa + 知乎） ──────────────────────
+# ── 多引擎配置（2026-11-19 新增: Exa + 知乎；2026-11-28 新增: Brave） ──
 EXA_API_KEY = os.environ.get("EXA_API_KEY", "").strip()
 EXA_CRED_TARGET = "exa:api-key"   # Windows 凭据管理器条目（hub 起子进程时不注入此环境变量）
 EXA_SEARCH_URL = "https://api.exa.ai/search"
@@ -58,6 +62,18 @@ ZHIHU_ACCESS_SECRET = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()  # 跨�
 ZHIHU_CRED_TARGET = "zhihu-cli:access-secret"   # Windows 凭据管理器条目名
 ZHIHU_SEARCH_URL = "https://developer.zhihu.com/api/v1/content/zhihu_search"
 ZHIHU_TIMEOUT = 30
+BRAVE_CRED_TARGET = "brave:api-key"
+BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+BRAVE_TIMEOUT = 25
+BRAVE_PROXY = os.environ.get("BRAVE_PROXY", "").strip()
+QUOTA_RULES = {
+    "tavily": {"limit": 1000, "unit": "credits", "period": "month"},
+    "exa":    {"limit": 10.0, "unit": "usd",     "period": "month"},
+    "zhihu":  {"limit": 5000, "unit": "count",   "period": "day"},
+    "brave":  {"limit": 1000, "unit": "count",   "period": "month"},
+}
+QUOTA_FILE = BASE_DIR / "state" / "search_quota.json"
+_quota_lock = threading.Lock()
 MAX_POOL_FACTOR = 2            # 候选池 = max_results * 该倍数（多源合并后先粗筛，交给 rerank 精排）
 
 TAVILY_TIMEOUT = 30            # Tavily 请求超时（秒）
@@ -185,6 +201,10 @@ async def tavily_search(query: str, max_results: int = 10, days: int = 0,
                         topic: str = "general") -> list[dict]:
     """调用 Tavily API。days 只在 topic="news" 下生效（Tavily 限制）:
     general 模式会静默忽略 days 并返回无发布时间的聚合页, 故只在 news 下带该参数。"""
+    exhausted, used, limit = _quota_exhausted("tavily")
+    if exhausted:
+        logger.warning("[Tavily] 本月配额已用尽（%d/%d credits），跳过", used, limit)
+        return []
     params = {
         "api_key": TAVILY_API_KEY,
         "query": query,
@@ -197,7 +217,11 @@ async def tavily_search(query: str, max_results: int = 10, days: int = 0,
     if topic == "news" and days > 0:
         params["days"] = days
     data = await _post_json(TAVILY_SEARCH_URL, params, TAVILY_TIMEOUT, TAVILY_RETRIES, "Tavily")
-    return data.get("results", [])
+    results = data.get("results") or []
+    if not results:
+        return []
+    _quota_consume("tavily", 2)
+    return results
 
 
 # ── 搜索引擎（Exa / 知乎，2026-11-19 新增） ───────────────────────
@@ -249,9 +273,98 @@ def _zhihu_secret() -> str:
     return ZHIHU_ACCESS_SECRET or (_read_windows_credential(ZHIHU_CRED_TARGET) or "")
 
 
+def _brave_key() -> str:
+    """Brave key：环境变量优先（跨平台），其次 Windows 凭据管理器。"""
+    return os.environ.get("BRAVE_API_KEY", "").strip() or (
+        _read_windows_credential(BRAVE_CRED_TARGET) or ""
+    )
+
+
+def _quota_state(engine: str) -> dict:
+    """读指定引擎当前周期用量；跨周期、文件异常、未知引擎都按 0 处理。"""
+    rule = QUOTA_RULES.get(engine)
+    if not rule:
+        return {"period": "", "used": 0}
+    period = datetime.now().strftime(
+        "%Y-%m" if rule["period"] == "month" else "%Y-%m-%d"
+    )
+    try:
+        with open(QUOTA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entry = data.get(engine) if isinstance(data, dict) else None
+        if not isinstance(entry, dict) or entry.get("period") != period:
+            return {"period": period, "used": 0}
+        used = max(0.0, float(entry.get("used", 0)))
+        if rule["unit"] == "usd":
+            used = round(used, 4)
+        elif used.is_integer():
+            used = int(used)
+        return {"period": period, "used": used}
+    except Exception:
+        return {"period": period, "used": 0}
+
+
+def _quota_consume(engine: str, amount: float = 1) -> None:
+    """成功后累计用量并原子落盘；未知引擎或写入失败均不影响检索。"""
+    rule = QUOTA_RULES.get(engine)
+    if not rule:
+        return
+    period = datetime.now().strftime(
+        "%Y-%m" if rule["period"] == "month" else "%Y-%m-%d"
+    )
+    with _quota_lock:
+        try:
+            with open(QUOTA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        entry = data.get(engine)
+        used = 0.0
+        if isinstance(entry, dict) and entry.get("period") == period:
+            try:
+                used = max(0.0, float(entry.get("used", 0)))
+            except (TypeError, ValueError):
+                used = 0.0
+        try:
+            delta = max(0.0, float(amount))
+        except (TypeError, ValueError):
+            delta = 0.0
+        used = round(used + delta, 4)
+        if rule["unit"] != "usd" and used.is_integer():
+            used = int(used)
+        data[engine] = {"period": period, "used": used}
+        try:
+            QUOTA_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = QUOTA_FILE.with_name(QUOTA_FILE.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, QUOTA_FILE)
+        except Exception as exc:
+            logger.warning("[Quota] %s 状态写入失败: %s", engine, exc)
+
+
+def _quota_exhausted(engine: str) -> tuple[bool, float, float]:
+    """返回 (是否用尽, 当前周期已用, 上限)；未知引擎恒为未用尽。"""
+    rule = QUOTA_RULES.get(engine)
+    if not rule:
+        return False, 0.0, 0.0
+    state = _quota_state(engine)
+    used = float(state["used"])
+    limit = float(rule["limit"])
+    return used >= limit, used, limit
+
+
 async def exa_search(query: str, max_results: int = 10, days: int = 0,
                      topic: str = "general") -> list[dict]:
     """调用 Exa /search。业务错误不重试（retries=0），失败由 search_all_engines 隔离。"""
+    exhausted, used, limit = _quota_exhausted("exa")
+    if exhausted:
+        logger.warning("[Exa] 本月配额已用尽（%.4f/%.2f USD），跳过", used, limit)
+        return []
     key = _exa_key()
     if not key:
         logger.warning("[Exa] 未读到 API key（环境变量与凭据管理器均无）")
@@ -265,8 +378,20 @@ async def exa_search(query: str, max_results: int = 10, days: int = 0,
     if days > 0:
         payload["startPublishedDate"] = (datetime.now() - timedelta(days=days)).isoformat()
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    data = await _post_json(EXA_SEARCH_URL, payload, EXA_TIMEOUT, 0, "Exa", headers=headers)
+    try:
+        data = await _post_json(EXA_SEARCH_URL, payload, EXA_TIMEOUT, 0, "Exa", headers=headers)
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 402:
+            logger.warning(
+                "[Exa] 免费额度已耗尽（HTTP 402），本月剩余调用将全部失败，等下月额度重置"
+            )
+            return []
+        raise
     cost = (data.get("costDollars") or {}).get("total")
+    try:
+        cost_value = max(0.0, float(cost or 0))
+    except (TypeError, ValueError):
+        cost_value = 0.0
     results = [
         {
             "title": r.get("title") or "",
@@ -276,13 +401,21 @@ async def exa_search(query: str, max_results: int = 10, days: int = 0,
         }
         for r in (data.get("results") or [])
     ]
-    logger.info("Exa 返回 %d 条 (costDollars.total=%s)", len(results), cost)
+    charge = cost_value if results else 0.0
+    if results:
+        _quota_consume("exa", charge)
+    logger.info("Exa 返回 %d 条 (costDollars.total=%s，本月 %.4f/%.2f USD)",
+                len(results), cost, used + charge, limit)
     return results
 
 
 async def zhihu_search(query: str, max_results: int = 10, days: int = 0,
                        topic: str = "general") -> list[dict]:
     """调用知乎开放平台 zhihu_search（GET）。Count 硬上限 10；Code!=0 视为业务错误，不重试。"""
+    exhausted, used, limit = _quota_exhausted("zhihu")
+    if exhausted:
+        logger.warning("[Zhihu] 今日配额已用尽（%d/%d），跳过", used, limit)
+        return []
     secret = _zhihu_secret()   # 每次调用现取，不缓存
     if not secret:
         logger.warning("[Zhihu] 未读到凭据（环境变量 ZHIHU_ACCESS_SECRET 与凭据管理器均无）")
@@ -312,7 +445,62 @@ async def zhihu_search(query: str, max_results: int = 10, days: int = 0,
         }
         for it in items
     ]
+    if results:
+        _quota_consume("zhihu", 1)
     logger.info("Zhihu 返回 %d 条", len(results))
+    return results
+
+
+async def brave_search(query: str, max_results: int = 10, days: int = 0,
+                       topic: str = "general") -> list[dict]:
+    """调用 Brave Web Search API（GET）。失败只记 warning，不重试。"""
+    key = _brave_key()
+    if not key:
+        logger.warning("[Brave] 未读到凭据（环境变量 BRAVE_API_KEY 与凭据管理器均无）")
+        return []
+    exhausted, used, limit = _quota_exhausted("brave")
+    if exhausted:
+        logger.warning(
+            "[Brave] 本月配额已用尽（%g/%g），跳过本次检索，等下月额度",
+            used, limit,
+        )
+        return []
+    params = {"q": query, "count": min(max_results, 20)}
+    if _is_cjk_query(query):
+        params["search_lang"] = "zh-hans"
+        params["country"] = "CN"
+    freshness = {1: "pd", 7: "pw", 30: "pm", 365: "py"}.get(days)
+    if freshness:
+        params["freshness"] = freshness
+    headers = {
+        "X-Subscription-Token": key,
+        "Accept": "application/json",
+    }
+    try:
+        resp = await asyncio.to_thread(
+            _http.get, BRAVE_SEARCH_URL, params=params, headers=headers,
+            timeout=BRAVE_TIMEOUT,
+            proxies={"http": BRAVE_PROXY, "https": BRAVE_PROXY} if BRAVE_PROXY else None,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        logger.warning("[Brave] 请求失败: %s", exc)
+        return []
+    items = (data.get("web") or {}).get("results") or []
+    results = [
+        {
+            "title": it.get("title") or "",
+            "url": it.get("url") or "",
+            "content": it.get("description") or "",
+            "published_date": it.get("age") or "",
+        }
+        for it in items
+    ]
+    if results:
+        _quota_consume("brave", 1)
+    logger.info("Brave 返回 %d 条（本月 %g/%g）",
+                len(results), used + (1 if results else 0), limit)
     return results
 
 
@@ -361,7 +549,7 @@ def merge_dedupe(results: list[dict]) -> list[dict]:
 def _engine_fingerprint() -> tuple:
     """可用引擎指纹: 配置变化时旧缓存自动失效（凭据读不到按不可用计）。"""
     return (bool(TAVILY_API_KEY), bool(_exa_key()),
-            bool(_zhihu_secret()))
+            bool(_zhihu_secret()), bool(_brave_key()))
 
 
 async def search_all_engines(query: str, max_results: int = 10, days: int = 0,
@@ -375,8 +563,10 @@ async def search_all_engines(query: str, max_results: int = 10, days: int = 0,
         engines.append(("Exa", exa_search))
     if include_zhihu and _zhihu_secret():
         engines.append(("Zhihu", zhihu_search))
+    if _brave_key():
+        engines.append(("Brave", brave_search))
     if not engines:
-        logger.warning("无可用搜索引擎（Tavily/Exa/知乎均未配置）")
+        logger.warning("无可用搜索引擎（Tavily/Exa/知乎/Brave 均未配置）")
         return []
 
     outcomes = await asyncio.gather(
@@ -740,8 +930,8 @@ def _is_cjk_query(query: str) -> bool:
     """查询是否以中文为主：汉字占非空白字符 >= 15%。
 
     用于 _smart_search 的双路径分流：
-      - 中文查询 -> 三源并发 + BGE 重排（本机 BGE 对中文对打分可靠）
-      - 英文查询 -> 英文直搜（Tavily+Exa，跳过 BGE，保留引擎原始相关性排序）
+      - 中文查询 -> 多源并发 + BGE 重排（本机 BGE 对中文打分可靠）
+      - 英文查询 -> 英文直搜（Tavily+Exa+Brave，跳过 BGE，保留引擎原始相关性排序）
     背景（2026-11-19 实测）：本机 BGE 部署对英文 query 系统性低分，同一批
     Exa 返回的 Anthropic/OpenAI 官方文档，英文 query 打分 -0.5~-2.9（全被
     min_score 过滤），中文 query 反而 0.5~1.8。而 Exa 英文原始排序本身很准
@@ -763,6 +953,22 @@ def _build_documents(raw_results: list[dict]) -> list[dict]:
             documents.append({"text": text, "title": r.get("title", ""), "url": r.get("url", ""),
                               "published_date": r.get("published_date") or ""})
     return documents
+
+
+def _as_bool(value, default: bool) -> bool:
+    """宽松解析布尔参数；未识别值回退 default。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def _clamp_int(value, default: int, lo: int, hi: int) -> int:
@@ -807,6 +1013,7 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
     top_k = _clamp_int(args.get("top_k"), 3, 1, max_results)
     days = _clamp_int(args.get("days"), 0, 0, 365)
     min_score = _clamp_float(args.get("min_score"), 0.3, -100.0, 100.0)   # 默认 0.3：只保留强相关（rerank 分数为 logits 尺度）
+    synthesize = _as_bool(args.get("synthesize"), True)
 
     # 检索模式: news 才有发布时间与时效过滤, general 适合深度/非新闻内容
     topic_arg = str(args.get("topic") or "auto").strip().lower()
@@ -885,6 +1092,16 @@ async def _smart_search(args: dict) -> list[types.TextContent]:
         # 质量源保底：被滤掉的高分质量源补入（最多 2 条，置于尾部，标注 source_boost）
         results = quality_boost(ranked, kept)
 
+    if not synthesize:
+        # 关掉 LLM 整理：直接回原始列表，跳过正文补全（它只服务于整理）
+        return _text({
+            "query": query,
+            "returned": len(results),
+            "results": results,
+            "cached": cache_hit,
+            "llm": "off",
+        })
+
     # 正文补全（只影响 content 字段，供 LLM 整理引用更充分的原文）
     await enhance_contents(results)
 
@@ -915,7 +1132,10 @@ async def handle_list_tools() -> list[types.Tool]:
         types.Tool(
             name="smart_search",
             description="统一搜索工具（原 smart_search / deep_search / rag_search 合并）。"
-                        "多引擎并发检索（Tavily 必选，Exa / 知乎配置后自动加入），"
+                        "多引擎并发检索（Tavily 必选，Exa / 知乎 / Brave 配置后自动加入），"
+                        "四引擎均有本地配额（Tavily 1000 credits/月且 advanced 每次 2 credits、"
+                        "Exa $10/月、知乎 5000 次/天、Brave 1000 次/月），"
+                        "用尽后各自自动跳过、不会报错也不会超支；"
                         "可选 BGE cross-encoder 相关性重排（未部署则保持引擎原始顺序），"
                         "只显示相关性大于 min_score（默认 0.3）的结果；"
                         "结果经内容级去重、站点约束与质量源保底净化；"
@@ -923,8 +1143,9 @@ async def handle_list_tools() -> list[types.Tool]:
                         "由 LLM 按当前时间核对时效；"
                         "默认由 LLM 去噪整理为「整理/推荐关键词/来源」固定格式，"
                         "LLM 不可用时降级为原始结果列表。"
+                        "synthesize=false 可跳过 LLM 整理，直接返回原始结果列表（更快、不消耗模型额度）。"
                         "如果没有任何相关结果，会明确回传“搜索工具无该结果”。"
-                        "查询为英文时自动走「英文直搜」：Tavily+Exa 并发、跳过 BGE 重排、"
+                        "查询为英文时自动走「英文直搜」：Tavily+Exa+Brave 并发、跳过 BGE 重排、"
                         "按引擎原始相关性排序取 top_k，min_score 在该模式下不生效。",
             inputSchema={
                 "type": "object",
@@ -958,6 +1179,12 @@ async def handle_list_tools() -> list[types.Tool]:
                         "type": "number",
                         "description": "相关性门槛，只保留相关性大于此值的结果（默认 0.3，BGE rerank 分数为 logits 尺度，0.3 以上为强相关）",
                         "default": 0.3
+                    },
+                    "synthesize": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否用 LLM 把结果去噪整理成「整理/推荐关键词/来源」格式（默认 true）。"
+                                       "关掉则直接返回原始 JSON 结果列表，跳过 LLM 调用与正文补全，更快、不消耗模型额度"
                     }
                 },
                 "required": ["query"]
